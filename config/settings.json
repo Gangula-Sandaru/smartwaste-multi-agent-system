@@ -1,0 +1,11 @@
+{
+  "bin_sensor": {
+    "agent_name": "BinSensorAgent",
+    "fleet_planner_name": "DynamicRouteFleetPlanner",
+    "thresholds": {
+      "medium_min_pct": 50.0,
+      "high_min_pct": 75.0,
+      "critical_min_pct": 90.0
+    }
+  }
+}
