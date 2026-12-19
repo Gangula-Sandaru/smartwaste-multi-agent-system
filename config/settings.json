@@ -7,5 +7,11 @@
       "high_min_pct": 75.0,
       "critical_min_pct": 90.0
     }
+  },
+  "gemini": {
+    "model": "gemini-2.5-flash",
+    "api_key_env_var": "GEMINI_API_KEY",
+    "timeout_seconds": 10.0,
+    "fallback_to_simulation": true
   }
 }
