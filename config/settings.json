@@ -1,0 +1,17 @@
+{
+  "bin_sensor": {
+    "agent_name": "BinSensorAgent",
+    "fleet_planner_name": "DynamicRouteFleetPlanner",
+    "thresholds": {
+      "medium_min_pct": 50.0,
+      "high_min_pct": 75.0,
+      "critical_min_pct": 90.0
+    }
+  },
+  "gemini": {
+    "model": "gemini-3.5-flash-lite",
+    "api_key_env_var": "GEMINI_API_KEY",
+    "timeout_seconds": 10.0,
+    "fallback_to_simulation": true
+  }
+}
