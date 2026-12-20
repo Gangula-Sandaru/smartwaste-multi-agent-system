@@ -1,0 +1,178 @@
+"""LangGraph nodes coordinating Gemini extraction, validation, and tools."""
+
+from typing import Any
+
+from ai_workflow.state import CitizenWorkflowState
+from ai_workflow.tools import ToolExecutionError, WasteWorkflowTools
+from services.gemini_service import GeminiService, GeminiServiceError
+from validation.report_validator import CitizenReportValidator
+
+
+def _append_trace(state: CitizenWorkflowState, node_name: str) -> list[str]:
+    """Return updated node_trace list without mutating incoming state."""
+    return [*state.get("node_trace", []), node_name]
+
+
+class WorkflowNodes:
+    """Thin coordination nodes delegating business logic to existing modules."""
+
+    def __init__(
+        self,
+        gemini_service: GeminiService,
+        validator: CitizenReportValidator,
+        tools: WasteWorkflowTools,
+    ) -> None:
+        """Initialize workflow nodes with independent service/agent components."""
+        self.gemini_service = gemini_service
+        self.validator = validator
+        self.tools = tools
+
+    def extract_node(self, state: CitizenWorkflowState) -> dict[str, Any]:
+        """Extract structured citizen report fields using GeminiService."""
+        trace = _append_trace(state, "extract")
+        raw_message = state.get("raw_message", "")
+
+        if not isinstance(raw_message, str) or not raw_message.strip():
+            return {
+                "extracted_report": None,
+                "extraction_source": None,
+                "extraction_error": "Citizen message must not be empty.",
+                "error_message": "Citizen message must not be empty.",
+                "status": "api_error",
+                "node_trace": trace,
+            }
+
+        try:
+            extraction = self.gemini_service.extract_citizen_report(raw_message)
+            return {
+                "extracted_report": extraction["report"],
+                "extraction_source": extraction["source"],
+                "extraction_error": None,
+                "error_message": None,
+                "status": "extracted",
+                "node_trace": trace,
+            }
+        except (GeminiServiceError, Exception) as exc:
+            err = f"Gemini extraction failed: {exc}"
+            return {
+                "extracted_report": None,
+                "extraction_source": None,
+                "extraction_error": err,
+                "error_message": err,
+                "status": "api_error",
+                "node_trace": trace,
+            }
+
+    def validate_node(self, state: CitizenWorkflowState) -> dict[str, Any]:
+        """Delegate report validation to CitizenReportValidator."""
+        trace = _append_trace(state, "validate")
+        extracted = state.get("extracted_report")
+
+        validation_result = self.validator.validate(extracted)
+        is_valid = bool(validation_result.get("is_valid", False))
+
+        return {
+            "validation_result": validation_result,
+            "is_valid": is_valid,
+            "clarification_message": validation_result.get("clarification_message"),
+            "status": "validated" if is_valid else "needs_clarification",
+            "node_trace": trace,
+        }
+
+    def collection_request_node(
+        self, state: CitizenWorkflowState
+    ) -> dict[str, Any]:
+        """Execute controlled tools to verify bin and dispatch collection request."""
+        trace = _append_trace(state, "create_collection_request")
+        tool_calls = list(state.get("tool_calls", []))
+        validation_result = state.get("validation_result") or {}
+        validated_report = validation_result.get("validated_report") or {}
+        req_template = validation_result.get("collection_request") or {}
+
+        location = validated_report.get("location") or req_template.get("location", "")
+        problem = validated_report.get("problem", "overflowing_bin")
+        urgency = validated_report.get("urgency", "medium")
+        priority = req_template.get("priority", urgency.upper())
+
+        try:
+            bin_info = self.tools.find_bin_by_location(location)
+            tool_calls.append({"tool": "find_bin_by_location", "args": {"location": location}})
+
+            bin_status = self.tools.check_bin_status(bin_info["bin_id"])
+            tool_calls.append({"tool": "check_bin_status", "args": {"bin_id": bin_info["bin_id"]}})
+
+            created = self.tools.create_collection_request(
+                bin_id=bin_info["bin_id"],
+                location=bin_info["location"],
+                priority=priority,
+                problem=problem,
+                urgency=urgency,
+                request_id=req_template.get("request_id"),
+                waste_weight_kg=bin_status.get("current_waste_kg"),
+            )
+            tool_calls.append(
+                {
+                    "tool": "create_collection_request",
+                    "args": {
+                        "bin_id": bin_info["bin_id"],
+                        "location": bin_info["location"],
+                        "priority": priority,
+                    },
+                }
+            )
+
+            return {
+                "bin_info": bin_info,
+                "bin_status": bin_status,
+                "collection_request": created["collection_request"],
+                "dispatched_message_id": created["message_id"],
+                "tool_calls": tool_calls,
+                "status": "collection_requested",
+                "error_message": None,
+                "node_trace": trace,
+            }
+        except (ToolExecutionError, Exception) as exc:
+            err = f"Workflow tool execution failed: {exc}"
+            return {
+                "collection_request": None,
+                "dispatched_message_id": None,
+                "tool_calls": tool_calls,
+                "status": "tool_error",
+                "error_message": err,
+                "node_trace": trace,
+            }
+
+    def clarification_node(self, state: CitizenWorkflowState) -> dict[str, Any]:
+        """Prepare clarification response when validation rejects a report."""
+        trace = _append_trace(state, "request_clarification")
+        clarification = state.get("clarification_message") or (
+            "Could you please provide more details, including the exact town "
+            "location and waste issue?"
+        )
+        return {
+            "clarification_message": clarification,
+            "collection_request": None,
+            "status": "needs_clarification",
+            "node_trace": trace,
+        }
+
+    def error_handler_node(self, state: CitizenWorkflowState) -> dict[str, Any]:
+        """Safely finalize workflow when Gemini API or tool execution fails."""
+        trace = _append_trace(state, "error_handler")
+        status = state.get("status", "error")
+        if status not in ("api_error", "tool_error"):
+            status = "api_error" if state.get("extraction_error") else "tool_error"
+
+        error_msg = (
+            state.get("error_message")
+            or state.get("extraction_error")
+            or "An unexpected workflow error occurred."
+        )
+        return {
+            "is_valid": False,
+            "collection_request": None,
+            "dispatched_message_id": None,
+            "status": status,
+            "error_message": error_msg,
+            "node_trace": trace,
+        }
