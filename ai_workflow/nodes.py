@@ -10,6 +10,96 @@ from validation.report_validator import CitizenReportValidator
 
 logger = logging.getLogger("smartwaste.gemini")
 
+_PLACEHOLDER_VALUES = {"", "unknown", "n/a", "na", "none", "null", "unspecified"}
+
+
+def _is_placeholder(value: Any) -> bool:
+    """Return True if a field value is missing or a generic placeholder."""
+    if value is None:
+        return True
+    return str(value).strip().lower() in _PLACEHOLDER_VALUES
+
+
+def _merge_reports(
+    previous_report: dict[str, Any] | None,
+    new_report: dict[str, Any],
+) -> dict[str, Any]:
+    """Preserve previously clarified fields when a follow-up omits them."""
+    if not isinstance(previous_report, dict):
+        return new_report
+
+    merged = dict(new_report)
+    for field in ("location", "problem"):
+        if _is_placeholder(merged.get(field)) and not _is_placeholder(
+            previous_report.get(field)
+        ):
+            merged[field] = previous_report[field]
+
+    if _is_placeholder(merged.get("request_type")) or (
+        merged.get("request_type") == "inquiry"
+        and not _is_placeholder(previous_report.get("request_type"))
+        and previous_report.get("request_type") != "inquiry"
+    ):
+        merged["request_type"] = previous_report["request_type"]
+
+    if _is_placeholder(merged.get("urgency")) or (
+        merged.get("urgency") == "low"
+        and previous_report.get("urgency") in ("medium", "high")
+        and _is_placeholder(new_report.get("problem"))
+    ):
+        merged["urgency"] = previous_report["urgency"]
+
+    return merged
+
+
+def _build_clarification_message(
+    extracted: dict[str, Any] | None,
+    validation_result: dict[str, Any] | None,
+    fallback: str | None,
+) -> str:
+    """Build a conversational clarification prompt for missing or unclear fields."""
+    val = validation_result or {}
+    if val.get("is_duplicate") and fallback:
+        return fallback
+
+    report = extracted if isinstance(extracted, dict) else {}
+    errors_text = " ".join(str(e) for e in val.get("errors", []))
+    questions: list[str] = []
+
+    if _is_placeholder(report.get("location")):
+        questions.append("- Where did you notice the issue?")
+    elif "Unknown location" in errors_text or "does not match a known bin" in errors_text:
+        questions.append(
+            "- Where did you notice the issue? (Please specify a valid town location.)"
+        )
+
+    if _is_placeholder(report.get("problem")):
+        questions.append("- What exactly is happening?")
+
+    if questions:
+        return "Could you please clarify?\n" + "\n".join(questions)
+
+    if fallback:
+        return fallback
+
+    return (
+        "Could you please clarify?\n"
+        "- Where did you notice the issue?\n"
+        "- What exactly is happening?"
+    )
+
+
+def _build_confirmation_message(
+    location: str,
+    problem: str,
+    request_type: str,
+) -> str:
+    """Format a concise summary when a citizen report is understood and dispatched."""
+    problem_label = problem.strip().replace("_", " ").capitalize() or "Waste issue"
+    req_clean = request_type.strip().replace("_", " ").capitalize() or "Collection"
+    request_label = req_clean if req_clean.lower().endswith("request") else f"{req_clean} request"
+    return f"Report understood\n{location} → {problem_label} → {request_label}."
+
 
 def _append_trace(state: CitizenWorkflowState, node_name: str) -> list[str]:
     """Return updated node_trace list without mutating incoming state."""
@@ -46,9 +136,23 @@ class WorkflowNodes:
             }
 
         try:
-            extraction = self.gemini_service.extract_citizen_report(raw_message)
+            history = state.get("conversation_history") or []
+            user_turns = [
+                str(msg.get("content", "")).strip()
+                for msg in history
+                if msg.get("role") == "user" and str(msg.get("content", "")).strip()
+            ]
+            if user_turns and raw_message.strip() not in user_turns:
+                extraction_input = "\n".join([*user_turns, raw_message.strip()])
+            else:
+                extraction_input = raw_message
+
+            extraction = self.gemini_service.extract_citizen_report(extraction_input)
+            merged_report = _merge_reports(
+                state.get("previous_report"), extraction["report"]
+            )
             return {
-                "extracted_report": extraction["report"],
+                "extracted_report": merged_report,
                 "extraction_source": extraction["source"],
                 "extraction_error": None,
                 "error_message": None,
@@ -137,11 +241,18 @@ class WorkflowNodes:
                 }
             )
 
+            confirmation = _build_confirmation_message(
+                location=bin_info["location"],
+                problem=problem,
+                request_type=validated_report.get("request_type", "collection"),
+            )
+
             return {
                 "bin_info": bin_info,
                 "bin_status": bin_status,
                 "collection_request": created["collection_request"],
                 "dispatched_message_id": created["message_id"],
+                "confirmation_message": confirmation,
                 "tool_calls": tool_calls,
                 "status": "collection_requested",
                 "error_message": None,
@@ -159,14 +270,16 @@ class WorkflowNodes:
             }
 
     def clarification_node(self, state: CitizenWorkflowState) -> dict[str, Any]:
-        """Prepare clarification response when validation rejects a report."""
+        """Prepare conversational clarification response when validation rejects a report."""
         trace = _append_trace(state, "request_clarification")
-        clarification = state.get("clarification_message") or (
-            "Could you please provide more details, including the exact town "
-            "location and waste issue?"
+        clarification = _build_clarification_message(
+            extracted=state.get("extracted_report"),
+            validation_result=state.get("validation_result"),
+            fallback=state.get("clarification_message"),
         )
         return {
             "clarification_message": clarification,
+            "confirmation_message": None,
             "collection_request": None,
             "status": "needs_clarification",
             "node_trace": trace,

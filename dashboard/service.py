@@ -65,6 +65,9 @@ class SmartWasteDashboardService:
         self.last_simulation: dict[str, Any] | None = None
         self.last_diversion_report: dict[str, Any] | None = None
         self.last_citizen_report: dict[str, Any] | None = None
+        self.citizen_conversation: list[dict[str, Any]] = []
+        self.awaiting_clarification: bool = False
+        self._pending_citizen_report: dict[str, Any] | None = None
         self.last_status_message: str = "Simulation initialized."
 
         self.total_waste_collected_kg: float = 0.0
@@ -73,6 +76,7 @@ class SmartWasteDashboardService:
         self.baseline_distance_km: float = 0.0
         self.baseline_fuel_liters: float = 0.0
         self.collected_batches_buffer: list[dict[str, Any]] = []
+        self._cumulative_organic_kg: float = 0.0
         self._sensor_cycle_count: int = 0
 
         return {
@@ -154,7 +158,7 @@ class SmartWasteDashboardService:
         )
 
         # Accumulate collected waste batches for LandfillDiversionAgent
-        for v_res in sim_result["vehicle_results"]:
+        for v_res in self._iter_vehicle_results(sim_result):
             for stop in v_res["completed_stops"]:
                 collected_kg = float(stop.get("collected_kg", 0.0))
                 if collected_kg > 0:
@@ -219,11 +223,23 @@ class SmartWasteDashboardService:
         )
         self.collected_batches_buffer.clear()
         self.last_diversion_report = report
+        self._cumulative_organic_kg = round(
+            self._cumulative_organic_kg
+            + float(report.get("category_weights_kg", {}).get("organic", 0.0)),
+            2,
+        )
         self.last_status_message = (
             f"Processed {report['total_collected_kg']:.1f} kg waste "
             f"(Diversion rate: {report['diversion_rate_pct']:.1f}%)."
         )
         return report
+
+    def clear_citizen_conversation(self) -> None:
+        """Reset the multi-turn citizen reporting conversation state."""
+        self.citizen_conversation = []
+        self.awaiting_clarification = False
+        self._pending_citizen_report = None
+        self.last_citizen_report = None
 
     def submit_citizen_complaint(self, complaint_text: str) -> dict[str, Any]:
         """Run the LangGraph CitizenReportWorkflow for a citizen complaint."""
@@ -242,11 +258,90 @@ class SmartWasteDashboardService:
             self.last_citizen_report = result
             return result
 
-        wf_result = dict(self.citizen_workflow.run(cleaned))
+        prior_history = (
+            [
+                {"role": m["role"], "content": m["content"]}
+                for m in self.citizen_conversation
+            ]
+            if self.awaiting_clarification
+            else []
+        )
+        previous_report = (
+            self._pending_citizen_report if self.awaiting_clarification else None
+        )
+        self.citizen_conversation.append({"role": "user", "content": cleaned})
+
+        try:
+            wf_result = dict(
+                self.citizen_workflow.run(
+                    cleaned,
+                    previous_report=previous_report,
+                    conversation_history=prior_history,
+                )
+            )
+        except Exception as exc:
+            wf_result = {
+                "raw_message": complaint_text,
+                "extracted_report": None,
+                "extraction_source": None,
+                "extraction_error": str(exc),
+                "validation_result": {"is_valid": False, "reason": str(exc)},
+                "is_valid": False,
+                "clarification_message": (
+                    "Unable to process the complaint right now. Please try again."
+                ),
+                "status": "error",
+            }
+            self.awaiting_clarification = False
+            self._pending_citizen_report = None
+            self.citizen_conversation.append(
+                {
+                    "role": "assistant",
+                    "content": wf_result["clarification_message"],
+                    "status": "error",
+                }
+            )
+            self.last_citizen_report = wf_result
+            self.last_status_message = f"Citizen report processing error: {exc}"
+            return wf_result
+
         self.fleet_planner.receive_requests()
         self.last_citizen_report = wf_result
+
+        status = wf_result.get("status", "unknown")
+        if status == "needs_clarification":
+            self.awaiting_clarification = True
+            self._pending_citizen_report = wf_result.get("extracted_report")
+            assistant_text = wf_result.get("clarification_message") or (
+                "Could you please clarify?\n"
+                "- Where did you notice the issue?\n"
+                "- What exactly is happening?"
+            )
+        elif wf_result.get("is_valid"):
+            self.awaiting_clarification = False
+            self._pending_citizen_report = None
+            assistant_text = (
+                wf_result.get("confirmation_message")
+                or "Report understood."
+            )
+        else:
+            self.awaiting_clarification = False
+            self._pending_citizen_report = None
+            assistant_text = (
+                wf_result.get("error_message")
+                or wf_result.get("clarification_message")
+                or f"Workflow status: {status}"
+            )
+
+        self.citizen_conversation.append(
+            {
+                "role": "assistant",
+                "content": assistant_text,
+                "status": status,
+            }
+        )
         self.last_status_message = (
-            f"Citizen report processed with status: {wf_result.get('status', 'unknown')}."
+            f"Citizen report processed with status: {status}."
         )
         return wf_result
 
@@ -374,11 +469,7 @@ class SmartWasteDashboardService:
             round((diverted_kg / total_kg) * 100.0, 2) if total_kg > 0 else 0.0
         )
 
-        organic_kg = 0.0
-        if self.last_diversion_report:
-            organic_kg = self.last_diversion_report.get(
-                "category_weights_kg", {}
-            ).get("organic", 0.0)
+        organic_kg = self._cumulative_organic_kg
 
         return {
             "organic_waste_kg": organic_kg if organic_kg > 0 else composted_kg,
@@ -441,7 +532,7 @@ class SmartWasteDashboardService:
             avg_rate = sum(v.fuel_consumption_rate for v in vehicles) / len(vehicles)
 
         run_base_dist = 0.0
-        for v_res in sim_result.get("vehicle_results", []):
+        for v_res in self._iter_vehicle_results(sim_result):
             for stop in v_res.get("completed_stops", []):
                 loc = stop["location"]
                 run_base_dist += 2.0 * matrix.get_distance(depot, loc)
@@ -456,6 +547,16 @@ class SmartWasteDashboardService:
         self.baseline_fuel_liters = round(
             self.baseline_fuel_liters + run_base_fuel, 4
         )
+
+    @staticmethod
+    def _iter_vehicle_results(sim_result: dict[str, Any]) -> list[dict[str, Any]]:
+        """Collect vehicle_results across initial and any reassigned simulation."""
+        results: list[dict[str, Any]] = []
+        current: dict[str, Any] | None = sim_result
+        while current is not None:
+            results.extend(current.get("vehicle_results", []))
+            current = current.get("reassigned_simulation")
+        return results
 
     @staticmethod
     def _compute_fuel_per_ton(fuel_liters: float, waste_kg: float) -> float:

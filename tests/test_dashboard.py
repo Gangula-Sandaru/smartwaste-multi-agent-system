@@ -86,6 +86,35 @@ class TestSmartWasteDashboardService(unittest.TestCase):
         self.assertIn("validation_result", result)
         self.assertTrue(result["is_valid"])
 
+    def test_citizen_clarification_conversation_flow(self) -> None:
+        """Verify multi-turn clarification conversation updates state and messages."""
+        first = self.service.submit_citizen_complaint(
+            "Something looks weird over there."
+        )
+        self.assertEqual(first["status"], "needs_clarification")
+        self.assertTrue(self.service.awaiting_clarification)
+        self.assertEqual(len(self.service.citizen_conversation), 2)
+        self.assertEqual(
+            self.service.citizen_conversation[1]["content"],
+            "Could you please clarify?\n"
+            "- Where did you notice the issue?\n"
+            "- What exactly is happening?",
+        )
+
+        second = self.service.submit_citizen_complaint(
+            "At the bus station. Garbage is overflowing."
+        )
+        self.assertTrue(second["is_valid"])
+        self.assertFalse(self.service.awaiting_clarification)
+        self.assertEqual(len(self.service.citizen_conversation), 4)
+        self.assertEqual(
+            self.service.citizen_conversation[3]["content"],
+            "Report understood\nBus Station → Overflowing bin → Collection request.",
+        )
+
+        self.service.clear_citizen_conversation()
+        self.assertEqual(self.service.citizen_conversation, [])
+
 
 class TestStreamlitPagesRender(unittest.TestCase):
     """Verify Streamlit main app and all four pages render without errors."""

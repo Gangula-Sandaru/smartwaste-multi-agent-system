@@ -104,10 +104,17 @@ class CitizenReportWorkflow:
             message_bus=message_bus,
         )
 
-    def run(self, message: str) -> CitizenWorkflowState:
+    def run(
+        self,
+        message: str,
+        previous_report: dict[str, Any] | None = None,
+        conversation_history: list[dict[str, str]] | None = None,
+    ) -> CitizenWorkflowState:
         """Execute the workflow for a citizen complaint and return final state."""
         initial_state: CitizenWorkflowState = {
             "raw_message": message,
+            "previous_report": previous_report,
+            "conversation_history": list(conversation_history or []),
             "tool_calls": [],
             "node_trace": [],
         }

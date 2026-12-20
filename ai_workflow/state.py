@@ -7,6 +7,8 @@ class CitizenWorkflowState(TypedDict, total=False):
     """Shared typed state passed between LangGraph workflow nodes."""
 
     raw_message: str
+    conversation_history: list[dict[str, str]]
+    previous_report: dict[str, Any] | None
     extracted_report: dict[str, Any] | None
     extraction_source: str | None
     extraction_error: str | None
@@ -14,6 +16,7 @@ class CitizenWorkflowState(TypedDict, total=False):
     validation_result: dict[str, Any] | None
     is_valid: bool
     clarification_message: str | None
+    confirmation_message: str | None
 
     bin_info: dict[str, Any] | None
     bin_status: dict[str, Any] | None

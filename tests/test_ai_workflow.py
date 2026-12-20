@@ -92,8 +92,68 @@ class TestAIWorkflow(unittest.TestCase):
         self.assertFalse(result["is_valid"])
         self.assertEqual(result["status"], "needs_clarification")
         self.assertIsNone(result["collection_request"])
-        self.assertIsNotNone(result["clarification_message"])
+        self.assertEqual(
+            result["clarification_message"],
+            "Could you please clarify?\n"
+            "- Where did you notice the issue?\n"
+            "- What exactly is happening?",
+        )
         self.assertEqual(self.bus.receive("DynamicRouteFleetPlanner"), [])
+
+    def test_clarification_conversation_follow_up_completes_request(self) -> None:
+        """Follow-up clarification completes report and formats confirmation."""
+        workflow = CitizenReportWorkflow(
+            town=self.town,
+            gemini_service=self.gemini,
+            message_bus=self.bus,
+        )
+
+        first = workflow.run("Something looks weird over there.")
+        self.assertEqual(first["status"], "needs_clarification")
+
+        second = workflow.run(
+            "At the bus station. Garbage is overflowing.",
+            previous_report=first.get("extracted_report"),
+            conversation_history=[
+                {"role": "user", "content": "Something looks weird over there."},
+                {"role": "assistant", "content": first["clarification_message"]},
+            ],
+        )
+
+        self.assertTrue(second["is_valid"])
+        self.assertEqual(second["status"], "collection_requested")
+        self.assertEqual(second["collection_request"]["bin_id"], "BIN-005")
+        self.assertEqual(
+            second["confirmation_message"],
+            "Report understood\nBus Station → Overflowing bin → Collection request.",
+        )
+
+    def test_clarification_merges_partial_turns(self) -> None:
+        """Partial follow-up merges location with problem from earlier turn."""
+        workflow = CitizenReportWorkflow(
+            town=self.town,
+            gemini_service=self.gemini,
+            message_bus=self.bus,
+        )
+
+        first = workflow.run("Garbage is overflowing.")
+        self.assertEqual(first["status"], "needs_clarification")
+        self.assertEqual(
+            first["clarification_message"],
+            "Could you please clarify?\n- Where did you notice the issue?",
+        )
+
+        second = workflow.run(
+            "At the bus station.",
+            previous_report=first.get("extracted_report"),
+            conversation_history=[
+                {"role": "user", "content": "Garbage is overflowing."},
+                {"role": "assistant", "content": first["clarification_message"]},
+            ],
+        )
+        self.assertTrue(second["is_valid"])
+        self.assertEqual(second["status"], "collection_requested")
+        self.assertEqual(second["collection_request"]["location"], "Bus Station")
 
     def test_gemini_api_failure_routes_to_error_handler(self) -> None:
         """API failure with fallback disabled routes extract -> error_handler."""
