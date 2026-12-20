@@ -1,5 +1,4 @@
 """Gemini API service for extracting structured citizen waste reports."""
-
 from dataclasses import dataclass
 import json
 import logging

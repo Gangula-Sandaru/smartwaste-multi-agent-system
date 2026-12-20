@@ -36,7 +36,19 @@ else:
     st.bar_chart(chart_df)
 
     st.subheader("Bin Details")
-    display_df = df.rename(
+    formatted_df = df.copy()
+    formatted_df["waste_type"] = formatted_df["waste_type"].astype(str).str.title()
+    formatted_df["status"] = (
+        formatted_df["status"].astype(str).str.replace("_", " ").str.title()
+    )
+    formatted_df["collection_requested"] = formatted_df["collection_requested"].map(
+        lambda val: "Yes" if bool(val) else "No"
+    )
+    formatted_df["current_waste_kg"] = formatted_df["current_waste_kg"].round(1)
+    formatted_df["waste_capacity_kg"] = formatted_df["waste_capacity_kg"].round(1)
+    formatted_df["fill_percentage"] = formatted_df["fill_percentage"].round(1)
+
+    display_df = formatted_df.rename(
         columns={
             "bin_id": "Bin ID",
             "location": "Location",

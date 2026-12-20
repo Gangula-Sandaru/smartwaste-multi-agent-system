@@ -330,18 +330,20 @@ class VehicleSimulator:
             self.fleet_planner.mark_request_completed(bin_obj.bin_id)
 
         if self.message_bus is not None:
-            self.message_bus.publish(
-                AgentMessage(
-                    sender=vehicle.vehicle_id,
-                    receiver="DynamicRouteFleetPlanner",
-                    message_type=MessageType.COMPLETED,
-                    data={
-                        "bin_id": bin_obj.bin_id,
-                        "location": bin_obj.location,
-                        "collected_kg": collectable,
-                    },
+            completed_payload = {
+                "bin_id": bin_obj.bin_id,
+                "location": bin_obj.location,
+                "collected_kg": collectable,
+            }
+            for receiver in ("DynamicRouteFleetPlanner", "BinSensorAgent"):
+                self.message_bus.publish(
+                    AgentMessage(
+                        sender=vehicle.vehicle_id,
+                        receiver=receiver,
+                        message_type=MessageType.COMPLETED,
+                        data=dict(completed_payload),
+                    )
                 )
-            )
 
         return collectable
 

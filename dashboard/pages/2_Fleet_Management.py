@@ -38,7 +38,23 @@ df = pd.DataFrame(vehicles)
 if df.empty:
     st.info("No vehicles registered in the fleet.")
 else:
-    display_df = df.rename(
+    formatted_df = df.copy()
+    formatted_df["available"] = formatted_df["available"].map(
+        lambda val: "Yes" if bool(val) else "No"
+    )
+    formatted_df["status"] = (
+        formatted_df["status"].astype(str).str.replace("_", " ").str.title()
+    )
+    formatted_df["current_route"] = formatted_df["current_route"].map(
+        lambda route: " → ".join(route) if isinstance(route, list) and route else (route or "—")
+    )
+    formatted_df["current_load_kg"] = formatted_df["current_load_kg"].round(1)
+    formatted_df["capacity_kg"] = formatted_df["capacity_kg"].round(1)
+    formatted_df["available_capacity_kg"] = formatted_df["available_capacity_kg"].round(1)
+    formatted_df["route_distance_km"] = formatted_df["route_distance_km"].round(2)
+    formatted_df["fuel_consumed_liters"] = formatted_df["fuel_consumed_liters"].round(2)
+
+    display_df = formatted_df.rename(
         columns={
             "vehicle_id": "Vehicle ID",
             "available": "Available",
