@@ -2,8 +2,10 @@
 
 from dataclasses import dataclass
 import json
+import logging
 import os
 from pathlib import Path
+import time
 from typing import Any
 
 try:
@@ -23,6 +25,59 @@ except ImportError:  # pragma: no cover - fallback when google-genai is unavaila
 DEFAULT_CONFIG_PATH = (
     Path(__file__).resolve().parent.parent / "config" / "settings.json"
 )
+DEFAULT_ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
+DEFAULT_LOG_PATH = Path(__file__).resolve().parent.parent / "logs" / "gemini.log"
+
+
+def _get_gemini_logger() -> logging.Logger:
+    """Return a configured logger for Gemini API requests and responses."""
+    logger = logging.getLogger("smartwaste.gemini")
+    if logger.handlers:
+        return logger
+
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+    formatter = logging.Formatter(
+        "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
+    )
+
+    stream_handler = logging.StreamHandler()
+    stream_handler.setFormatter(formatter)
+    logger.addHandler(stream_handler)
+
+    try:
+        DEFAULT_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        file_handler = logging.FileHandler(DEFAULT_LOG_PATH, encoding="utf-8")
+        file_handler.setFormatter(formatter)
+        logger.addHandler(file_handler)
+    except OSError:
+        pass
+
+    return logger
+
+
+logger = _get_gemini_logger()
+
+
+def _read_env_file_value(env_var: str, env_path: Path = DEFAULT_ENV_PATH) -> str:
+    """Read a single key from a .env file if it exists (no external dependency)."""
+    if not env_path.is_file():
+        return ""
+    try:
+        for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[len("export "):].strip()
+            if "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            if key.strip() == env_var:
+                return value.strip().strip('"').strip("'")
+    except OSError:
+        return ""
+    return ""
 
 
 class GeminiServiceError(RuntimeError):
@@ -78,7 +133,7 @@ else:
 class GeminiConfig:
     """Configuration for the GeminiService."""
 
-    model: str = "gemini-2.5-flash"
+    model: str = "gemini-3.5-flash-lite"
     api_key_env_var: str = "GEMINI_API_KEY"
     timeout_seconds: float = 10.0
     fallback_to_simulation: bool = True
@@ -129,7 +184,10 @@ class GeminiService:
             self.config = GeminiConfig()
 
         self.simulation_mode = simulation_mode
-        self._api_key = os.environ.get(self.config.api_key_env_var, "").strip()
+        self._api_key = (
+            os.environ.get(self.config.api_key_env_var, "").strip()
+            or _read_env_file_value(self.config.api_key_env_var)
+        )
         self._client = client
 
     def extract_citizen_report(self, message: str) -> dict[str, Any]:
@@ -138,30 +196,55 @@ class GeminiService:
             raise ValueError("Citizen message must be a non-empty string.")
 
         if self.simulation_mode or not self._can_use_api():
-            return self._build_response(
+            reason = "simulation_mode=True" if self.simulation_mode else "no_api_key_or_sdk"
+            logger.info(
+                "Skipping live Gemini request (%s); using offline simulation for message=%r",
+                reason,
+                message,
+            )
+            result = self._build_response(
                 extracted=self._simulate_extraction(message),
                 source="simulation",
                 error=None,
             )
+            logger.info(
+                "Extracted citizen report (source=%s): %s",
+                result["source"],
+                json.dumps(result["report"]),
+            )
+            return result
 
         try:
             extracted = self._call_gemini_api(message)
-            return self._build_response(
+            result = self._build_response(
                 extracted=extracted,
                 source="gemini_api",
                 error=None,
             )
+            logger.info(
+                "Extracted citizen report (source=%s): %s",
+                result["source"],
+                json.dumps(result["report"]),
+            )
+            return result
         except Exception as exc:
+            logger.error("Gemini API call failed: %s", exc)
             if not self.config.fallback_to_simulation:
                 raise GeminiServiceError(
                     f"Gemini API extraction failed: {exc}"
                 ) from exc
 
-            return self._build_response(
+            result = self._build_response(
                 extracted=self._simulate_extraction(message),
                 source="simulation_fallback",
                 error=str(exc),
             )
+            logger.info(
+                "Extracted citizen report (source=%s): %s",
+                result["source"],
+                json.dumps(result["report"]),
+            )
+            return result
 
     def _can_use_api(self) -> bool:
         """Return True if a client is injected or SDK + API key are ready."""
@@ -208,20 +291,35 @@ class GeminiService:
             else config_kwargs
         )
 
+        logger.info(
+            "Sending request to Gemini (model=%s, message=%r)",
+            self.config.model,
+            message,
+        )
+        start_time = time.perf_counter()
         response = client.models.generate_content(
             model=self.config.model,
             contents=prompt,
             config=gen_config,
         )
+        elapsed_ms = (time.perf_counter() - start_time) * 1000.0
 
+        raw_text = getattr(response, "text", None)
         parsed = getattr(response, "parsed", None)
+        logger.info(
+            "Received response from Gemini in %.1f ms (raw_text=%r, has_parsed=%s)",
+            elapsed_ms,
+            raw_text,
+            parsed is not None,
+        )
+
         if parsed is not None:
             if hasattr(parsed, "model_dump"):
                 return parsed.model_dump()
             if isinstance(parsed, dict):
                 return parsed
 
-        text = getattr(response, "text", "")
+        text = raw_text or ""
         if not text:
             raise GeminiServiceError("Gemini API returned an empty response.")
 

@@ -1,11 +1,14 @@
 """LangGraph nodes coordinating Gemini extraction, validation, and tools."""
 
+import logging
 from typing import Any
 
 from ai_workflow.state import CitizenWorkflowState
 from ai_workflow.tools import ToolExecutionError, WasteWorkflowTools
 from services.gemini_service import GeminiService, GeminiServiceError
 from validation.report_validator import CitizenReportValidator
+
+logger = logging.getLogger("smartwaste.gemini")
 
 
 def _append_trace(state: CitizenWorkflowState, node_name: str) -> list[str]:
@@ -70,6 +73,13 @@ class WorkflowNodes:
 
         validation_result = self.validator.validate(extracted)
         is_valid = bool(validation_result.get("is_valid", False))
+        logger.info(
+            "Workflow validated extracted report: is_valid=%s, location=%r, problem=%r, urgency=%r",
+            is_valid,
+            (extracted or {}).get("location") if isinstance(extracted, dict) else None,
+            (extracted or {}).get("problem") if isinstance(extracted, dict) else None,
+            (extracted or {}).get("urgency") if isinstance(extracted, dict) else None,
+        )
 
         return {
             "validation_result": validation_result,
@@ -109,6 +119,12 @@ class WorkflowNodes:
                 urgency=urgency,
                 request_id=req_template.get("request_id"),
                 waste_weight_kg=bin_status.get("current_waste_kg"),
+            )
+            logger.info(
+                "Workflow used extracted report to create collection_request: bin_id=%s, location=%r, priority=%s",
+                bin_info["bin_id"],
+                bin_info["location"],
+                priority,
             )
             tool_calls.append(
                 {

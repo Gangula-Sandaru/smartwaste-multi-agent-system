@@ -9,7 +9,7 @@
     }
   },
   "gemini": {
-    "model": "gemini-2.5-flash",
+    "model": "gemini-3.5-flash-lite",
     "api_key_env_var": "GEMINI_API_KEY",
     "timeout_seconds": 10.0,
     "fallback_to_simulation": true
